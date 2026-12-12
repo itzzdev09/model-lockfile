@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "modellock"
+version = "0.0.1"
+description = "A lockfile and verifier for ML models: pin revisions, hash files, scan pickles, emit a CycloneDX ML-BOM."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "devve" }]
+keywords = ["ml", "security", "supply-chain", "huggingface", "sbom", "cyclonedx", "pickle"]
+dependencies = []
+
+[project.optional-dependencies]
+hub = ["huggingface_hub>=0.23"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+modellock = "modellock.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["modellock"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

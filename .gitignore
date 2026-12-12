@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Tool outputs
+*.sarif
+*.patch
+run.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
