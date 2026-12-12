@@ -1,0 +1,21 @@
+name: modellock
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for unpinned model loads
+        uses: ./
+        with:
+          paths: "examples"
+          fail-on-unpinned: "false"   # example file is intentionally unpinned

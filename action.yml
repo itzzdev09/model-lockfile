@@ -1,0 +1,50 @@
+name: "modellock"
+description: "Fail CI on unpinned Hugging Face model loads and malicious pickles."
+branding:
+  icon: "lock"
+  color: "purple"
+
+inputs:
+  paths:
+    description: "Space-separated source paths to scan for unpinned loads."
+    required: false
+    default: "."
+  scan-dir:
+    description: "Optional model directory to static-scan for malicious pickles."
+    required: false
+    default: ""
+  fail-on-unpinned:
+    description: "Fail when an unpinned model load is found."
+    required: false
+    default: "true"
+  python-version:
+    required: false
+    default: "3.12"
+
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install modellock
+      shell: bash
+      run: pip install "${{ github.action_path }}"
+
+    - name: Discover unpinned model loads
+      shell: bash
+      run: |
+        set +e
+        python -m modellock discover ${{ inputs.paths }}
+        code=$?
+        set -e
+        if [ "$code" = "1" ] && [ "${{ inputs.fail-on-unpinned }}" != "true" ]; then
+          code=0
+        fi
+        exit $code
+
+    - name: Static-scan model artifacts
+      if: ${{ inputs.scan-dir != '' }}
+      shell: bash
+      run: python -m modellock scan "${{ inputs.scan-dir }}"
