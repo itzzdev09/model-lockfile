@@ -1,7 +1,7 @@
 # modellock
 
 A **lockfile and verifier for ML models** — `package-lock.json` + Dependabot,
-but for Hugging Face (and friends).
+but for Hugging Face models and datasets.
 
 ## The risk
 
@@ -11,88 +11,97 @@ malicious model in its place. Thousands of open-source projects hard-code such
 names and fetch the floating `latest`, so a takeover ships straight into their
 pipeline. The standard fix is pinning an immutable commit `revision`.
 
-## What exists, and the gap
+## What it does
 
-`hfpin` already flags unpinned downloads and adds `revision=` SHAs, and ships a
-GitHub Action. `modellock` goes further by treating models like a locked
-dependency tree:
+`hfpin` already flags unpinned downloads and adds `revision=` SHAs. `modellock`
+treats models like a locked dependency tree:
 
-- a real **lockfile** with per-file content hashes, not just a commit SHA;
-- **org-identity drift** detection (creation date / owner id), to catch a
-  re-registered namespace even when a name still resolves;
-- **pickle / `trust_remote_code` scanning** (delegating to `picklescan` /
-  `fickling`, not reinventing them);
-- a **CycloneDX ML-BOM** export;
-- **update PRs** that bump pinned revisions with a diff summary.
+- a **lockfile** with the pinned commit, per-file SHA-256 (from the Hub's LFS
+  metadata) and the owning account, for models *and* datasets;
+- **drift detection** against the live Hub: repo gone, owner changed, renamed,
+  pinned commit vanished, file hash changed;
+- **safe updates**: `update` bumps entries to the latest commit but refuses any
+  entry whose owner changed — that is the takeover signal, left for a human;
+- **source pinning**: `pin` writes `revision="<sha>"` into your calls;
+- a **static pickle scanner** that walks opcodes with `pickletools` (never
+  unpickles) and flags dangerous imports, plus repos that ship custom code;
+- a **CycloneDX 1.6 ML-BOM** export.
 
-(Some of this could instead land as contributions to `hfpin` — decide once the
-scanner exists.)
+## Install
 
-## Architecture
-
-```
-modellock/
-  discover.py   # [built] AST scan for unpinned from_pretrained/hf_hub_download/... loads
-  lock.py       # [built] read/write models.lock (commit SHA + per-file sha256 + owner snapshot)
-  verify.py     # [built] diff live hub state vs lock: hash change, vanished commit, owner drift, rename
-  scan.py       # [built] static pickle opcode scan + trust_remote_code / custom-code flags
-  bom.py        # [built] CycloneDX 1.6 ML-BOM emit
-  cli.py        # [built] modellock discover | scan | verify | bom
-  update.py     # [planned] open PRs that re-pin revisions
+```bash
+pip install -e .            # offline core, standard library only
+pip install -e ".[hub]"     # + huggingface_hub for lock --hub / verify / update
 ```
 
 ## Usage
 
 ```bash
-pip install -e .            # offline core, no deps
-pip install -e ".[hub]"     # + huggingface_hub for `verify`
-
-modellock discover src/                 # flag unpinned loads; exit 1 on any (CI gate)
-modellock scan ./model_dir              # static pickle + custom-code scan; exit 1 on high
-modellock verify --lock models.lock     # diff the lock against the live Hub
-modellock bom --lock models.lock        # emit a CycloneDX ML-BOM
+modellock discover src/             # flag unpinned loads; exit 1 on any (CI gate)
+modellock lock src/ --hub           # create models.lock, resolving each entry on the Hub
+modellock pin src/                  # write revision="<locked sha>" into the source
+modellock verify --lock models.lock # diff the lock against the live Hub; exit 1 on drift
+modellock update                    # bump to latest; exit 1 if any bump was blocked
+modellock scan ./model_dir          # static pickle + custom-code scan; exit 1 on high
+modellock bom --lock models.lock    # emit a CycloneDX ML-BOM
 ```
 
-`discover` and `scan` are fully static — no network, no unpickling. `verify`
-is the only command that reaches the Hub. A GitHub Action
-([`action.yml`](action.yml), sample [workflow](.github/workflows/modellock.yml))
-runs `discover`/`scan` as a CI gate.
+Typical adoption: `lock --hub` → `pin` → commit both → run `discover` and
+`verify` in CI, and `update` on a schedule (open the PR with your usual
+tooling). `discover`, `pin`, `scan` and `bom` never touch the network.
 
-### `models.lock` (sketch)
+Recognised loaders: `from_pretrained`, `hf_hub_download`, `snapshot_download`,
+`pipeline(..., model=...)`, `load_dataset`. A revision counts as pinned only
+when it is a full 40-hex commit SHA — branches and tags are mutable.
+
+### `models.lock`
 
 ```json
 {
   "version": 1,
   "models": {
-    "bert-base-uncased": {
+    "google-bert/bert-base-uncased": {
       "repo": "google-bert/bert-base-uncased",
       "revision": "86b5e0934494bd15c9632b12f734a8a67f723594",
-      "files": { "model.safetensors": "sha256:…", "config.json": "sha256:…" },
-      "owner": { "id": "google-bert", "created": "2022-11-02", "type": "org" },
-      "license": "apache-2.0"
+      "files": { "model.safetensors": "sha256:…" },
+      "owner": { "id": "google-bert", "created": null, "type": null },
+      "license": null,
+      "kind": "model"
     }
   }
 }
 ```
 
-## Cost
+## Drift kinds (`verify`)
 
-Free. The Hugging Face public API works without a paid key.
+| Kind | Meaning |
+|---|---|
+| `repo_gone` | the id no longer resolves — the namespace may be free to re-register |
+| `owner_changed` | the owning account differs from the lock — treat as a takeover |
+| `renamed` | the id now redirects to another canonical repo |
+| `commit_vanished` | the pinned commit no longer exists |
+| `hash_changed` | a locked file's content differs at the pinned commit |
 
-## Enhancements
+## CI
 
-- Verify OpenSSF model-signing (Sigstore) signatures.
-- Cover datasets, and other registries: ModelScope, Ollama, `torch.hub`
-  (which loads from GitHub repos — same takeover risk).
-- Check the local HF cache against the lock.
-- Publish a dataset of abandoned orgs still referenced by popular repos and
-  notify maintainers. **Do not register the names yourself — report them.**
+- [`action.yml`](action.yml) — composite Action running `discover` (and
+  optionally `scan`) as a gate; sample in [`.github/workflows/modellock.yml`](.github/workflows/modellock.yml).
+- [`.github/workflows/tests.yml`](.github/workflows/tests.yml) — test suite on
+  Python 3.11–3.13.
 
-## Status
+## Limits
 
-Offline core built and tested (discover, lock, scan, verify-diff, bom, CLI,
-Action). Remaining: `update.py` (re-pin PRs) and live-Hub integration testing
-for `verify`.
+- Model ids must be string literals to be locked or pinned; dynamic ids are
+  reported as warnings.
+- Owner tracking is by account id; account creation dates are not fetched.
+- Only the Hugging Face Hub. ModelScope, Ollama and `torch.hub` (GitHub repos,
+  same takeover risk) are not covered.
+- Signature verification (OpenSSF model signing / Sigstore) is not implemented.
+
+## Responsible use
+
+If you find a popular project still loading from an abandoned namespace,
+report it to the maintainers. **Do not register the name yourself.**
 
 ## License
 
