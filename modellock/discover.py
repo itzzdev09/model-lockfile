@@ -34,6 +34,7 @@ class Load:
     revision: str | None
     pinned: bool
     reason: str
+    kind: str = "model"  # "model" | "dataset"
 
 
 def _literal(node: ast.AST) -> str | None:
@@ -60,13 +61,19 @@ def _scan_tree(tree: ast.AST, file: str) -> list[Load]:
         if name not in _LOADERS:
             continue
 
-        model_id = _literal(node.args[0]) if node.args else None
+        # pipeline(task, model=...): the first positional arg is the task name,
+        # not a repo id, so only the `model` keyword identifies the model.
+        if name == "pipeline":
+            model_id = None
+        else:
+            model_id = _literal(node.args[0]) if node.args else None
         revision = None
         for kw in node.keywords:
             if kw.arg in _ID_KW and model_id is None:
                 model_id = _literal(kw.value)
             if kw.arg in _REV_KW:
                 revision = _literal(kw.value)
+        kind = "dataset" if name == "load_dataset" else "model"
 
         if revision is None:
             pinned, reason = False, "no revision pinned"
@@ -75,7 +82,7 @@ def _scan_tree(tree: ast.AST, file: str) -> list[Load]:
         else:
             pinned, reason = False, f"revision {revision!r} is mutable (not a commit sha)"
 
-        out.append(Load(file, node.lineno, name, model_id, revision, pinned, reason))
+        out.append(Load(file, node.lineno, name, model_id, revision, pinned, reason, kind))
     return out
 
 
