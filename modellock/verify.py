@@ -25,6 +25,7 @@ _ORDER = ["repo_gone", "owner_changed", "renamed", "commit_vanished", "hash_chan
 class Snapshot:
     exists: bool = True
     revision_exists: bool = True
+    revision: str | None = None         # commit sha the snapshot was taken at
     canonical_repo: str | None = None   # where the id resolves to now
     owner_id: str | None = None
     owner_created: str | None = None
@@ -72,17 +73,17 @@ def diff(locked: LockedModel, live: Snapshot | None) -> list[Drift]:
 
 
 def verify_lockfile(lock: Lockfile, fetch) -> dict[str, list[Drift]]:
-    """``fetch(repo, revision) -> Snapshot | None`` for each locked model."""
+    """``fetch(repo, revision, kind) -> Snapshot | None`` for each locked entry."""
     report: dict[str, list[Drift]] = {}
     for key in lock.keys():
         m = lock.models[key]
-        drifts = diff(m, fetch(m.repo, m.revision))
+        drifts = diff(m, fetch(m.repo, m.revision, m.kind))
         if drifts:
             report[key] = drifts
     return report
 
 
-def fetch_snapshot(repo: str, revision: str | None):  # pragma: no cover - online
+def fetch_snapshot(repo: str, revision: str | None, kind: str = "model"):  # pragma: no cover - online
     """Build a Snapshot from the live Hub. Requires ``huggingface_hub``."""
     try:
         from huggingface_hub import HfApi
@@ -91,14 +92,15 @@ def fetch_snapshot(repo: str, revision: str | None):  # pragma: no cover - onlin
         raise RuntimeError("install extra 'hub' (pip install modellock[hub])") from e
 
     api = HfApi()
+    get = api.dataset_info if kind == "dataset" else api.model_info
     try:
-        info = api.model_info(repo, revision=revision, files_metadata=True)
+        info = get(repo, revision=revision, files_metadata=True)
     except RepositoryNotFoundError:
         return Snapshot(exists=False)
     except RevisionNotFoundError:
-        base = api.model_info(repo, files_metadata=True)
-        return Snapshot(revision_exists=False, canonical_repo=base.id,
-                        owner_id=base.author)
+        base = get(repo, files_metadata=True)
+        return Snapshot(revision_exists=False, revision=base.sha,
+                        canonical_repo=base.id, owner_id=base.author)
 
     files: dict[str, str] = {}
     for sib in info.siblings or []:
@@ -106,4 +108,5 @@ def fetch_snapshot(repo: str, revision: str | None):  # pragma: no cover - onlin
         sha = (lfs or {}).get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
         if sha:
             files[sib.rfilename] = f"sha256:{sha}"
-    return Snapshot(canonical_repo=info.id, owner_id=info.author, files=files)
+    return Snapshot(revision=info.sha, canonical_repo=info.id,
+                    owner_id=info.author, files=files)
