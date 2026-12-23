@@ -1,22 +1,25 @@
 """Create, update and apply a lockfile.
 
   build_lock   discovered loads -> models.lock (optionally resolving each entry
-               against the Hub: head commit, file hashes, owner)
+               against the Hub: head commit, file hashes, repo and owner identity)
   update_lock  move entries to the latest commit, like a dependency bump —
-               but never across an owner change (that is the takeover signal;
-               it is reported as blocked and left for a human)
+               but never when the repo or account behind the name was replaced
+               (the takeover signal); those are reported as blocked for a human
   pin_source   rewrite source so every load passes revision="<locked sha>"
 
 ``fetch(repo, revision, kind) -> Snapshot | None`` is injected, so all of this
-is testable offline; the CLI passes ``verify.fetch_snapshot``.
+is testable offline; the CLI passes ``hub.fetch_snapshot``.
 """
 from __future__ import annotations
 
 import ast
+import json
 from dataclasses import dataclass
 
-from .discover import Load, _LOADERS, _REV_KW, _SHA_RE, _call_name, _literal
-from .lock import Lockfile, LockedModel, Owner
+from . import discover as disc
+from .discover import Load, _SHA_RE
+from .lock import Lockfile, LockedModel, Owner, lock_key
+from .verify import Snapshot, fetch_all, identity_drift
 
 
 @dataclass
@@ -27,73 +30,80 @@ class Update:
     blocked: str | None = None  # reason the bump was refused
 
 
-def _fill(entry: LockedModel, fetch) -> str | None:
-    """Resolve an entry against the Hub. Returns a warning or None."""
-    snap = fetch(entry.repo, entry.revision, entry.kind)
-    if snap is None or not snap.exists:
-        return f"{entry.repo}: not found on the Hub"
-    if not snap.revision_exists:
-        return f"{entry.repo}: revision {entry.revision} not found"
+def _apply(entry: LockedModel, snap: Snapshot) -> None:
+    entry.repo = snap.canonical_repo or entry.repo
     entry.revision = snap.revision or entry.revision
     entry.files = dict(snap.files)
-    entry.owner = Owner(id=snap.owner_id, created=snap.owner_created,
-                        type=entry.owner.type)
-    return None
+    entry.uid = snap.repo_uid or entry.uid
+    entry.license = snap.license or entry.license
+    if snap.owner_id:
+        entry.owner = Owner(id=snap.owner_id, uid=snap.owner_uid,
+                            created=snap.owner_created, type=snap.owner_type)
 
 
 def build_lock(loads: list[Load], fetch=None,
                existing: Lockfile | None = None) -> tuple[Lockfile, list[str]]:
     lock = existing or Lockfile()
     warnings: list[str] = []
+    todo: dict[str, str] = {}  # key -> where it was first seen
     for load in loads:
-        where = f"{load.file}:{load.line}"
         if not load.model_id:
-            warnings.append(f"{where}: model id is not a string literal; lock it by hand")
+            warnings.append(f"{load.where}: model id is not a string literal; lock it by hand")
             continue
-        key = load.model_id
+        key = lock_key(load.model_id, load.kind)
         pinned = load.revision if load.pinned else None
-        if key in lock.models:
-            cur = lock.models[key].revision
-            if pinned and cur and pinned != cur:
-                warnings.append(f"{where}: {key} pinned to {pinned[:12]} here but "
-                                f"{cur[:12]} in the lock; lock kept")
+        if key not in lock.models:
+            lock.upsert(key, LockedModel(repo=load.model_id, revision=pinned, kind=load.kind))
+            todo[key] = load.where
             continue
-        entry = LockedModel(repo=key, revision=pinned, kind=load.kind)
-        if fetch is not None:
-            w = _fill(entry, fetch)
-            if w:
-                warnings.append(f"{where}: {w}")
-        elif not pinned:
-            warnings.append(f"{where}: {key} is unpinned; run `lock --hub` to resolve a commit")
-        lock.upsert(key, entry)
+        cur = lock.models[key]
+        if pinned and cur.revision and pinned != cur.revision:
+            warnings.append(f"{load.where}: {key} pinned to {pinned[:12]} here but "
+                            f"{cur.revision[:12]} in the lock; lock kept")
+        elif not cur.files and not cur.uid:  # locked offline earlier; finish it
+            cur.revision = cur.revision or pinned
+            todo.setdefault(key, load.where)
+
+    if fetch is None:
+        warnings += [f"{where}: {key} is unpinned; run `lock --hub` to resolve a commit"
+                     for key, where in todo.items() if not lock.models[key].revision]
+        return lock, warnings
+
+    snaps = fetch_all(Lockfile(models={k: lock.models[k] for k in todo}), fetch)
+    for key, where in todo.items():
+        snap, entry = snaps[key], lock.models[key]
+        if snap is None or not snap.exists:
+            warnings.append(f"{where}: {key}: not found on the Hub")
+        elif not snap.revision_exists:
+            warnings.append(f"{where}: {key}: revision {entry.revision} not found")
+        else:
+            _apply(entry, snap)
     return lock, warnings
 
 
 def update_lock(lock: Lockfile, fetch) -> list[Update]:
     out: list[Update] = []
+    heads = fetch_all(lock, fetch, at_locked=False)
     for key in lock.keys():
-        m = lock.models[key]
-        snap = fetch(m.repo, None, m.kind)
+        m, snap = lock.models[key], heads[key]
         if snap is None or not snap.exists:
             out.append(Update(key, m.revision, None, "repo no longer resolves"))
             continue
-        if m.owner.id and snap.owner_id and snap.owner_id != m.owner.id:
+        drift = identity_drift(m, snap)
+        if drift:
             out.append(Update(key, m.revision, snap.revision,
-                              f"owner changed {m.owner.id!r} -> {snap.owner_id!r}"))
+                              f"{drift[0].kind.replace('_', ' ')}: {drift[0].detail}"))
             continue
         if snap.revision and snap.revision != m.revision:
             out.append(Update(key, m.revision, snap.revision))
-            m.revision = snap.revision
-            m.files = dict(snap.files)
-            if snap.owner_id:
-                m.owner.id = snap.owner_id
+            _apply(m, snap)
     return out
 
 
-def pin_source(code: str, lock: Lockfile) -> tuple[str, int]:
-    """Add/replace ``revision=`` on loads whose model is locked to a sha."""
-    tree = ast.parse(code)
-    lines = code.splitlines(keepends=True)
+# -- pin -----------------------------------------------------------------
+def _pin_edits(code: str, tree: ast.AST, sites: list[disc.CallSite],
+               lock: Lockfile) -> list[tuple[int, int, str]]:
+    lines = disc.split_lines(code)
     offsets = [0]
     for ln in lines:
         offsets.append(offsets[-1] + len(ln))
@@ -104,38 +114,64 @@ def pin_source(code: str, lock: Lockfile) -> tuple[str, int]:
         return offsets[lineno - 1] + len(line.encode("utf-8")[:col].decode("utf-8", "replace"))
 
     edits: list[tuple[int, int, str]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _call_name(node) not in _LOADERS:
-            continue
-        if _call_name(node) == "pipeline":
-            model_id = None
-        else:
-            model_id = _literal(node.args[0]) if node.args else None
-        rev_kw = None
-        for kw in node.keywords:
-            if model_id is None and kw.arg in ("pretrained_model_name_or_path", "repo_id",
-                                               "model", "path", "model_id",
-                                               "model_name_or_path"):
-                model_id = _literal(kw.value)
-            if kw.arg in _REV_KW:
-                rev_kw = kw
-        entry = lock.models.get(model_id or "")
+    for c in sites:
+        entry = lock.models.get(lock_key(c.model_id or "", c.kind))
         if not entry or not entry.revision or not _SHA_RE.match(entry.revision):
             continue
-        value = f'"{entry.revision}"'
-        if rev_kw is not None:
-            if _literal(rev_kw.value) == entry.revision:
-                continue
-            v = rev_kw.value
+        if c.revision == entry.revision:
+            continue
+        value, node = f'"{entry.revision}"', c.node
+        if any(disc.IGNORE in ln for ln in lines[node.lineno - 1:node.end_lineno]):
+            continue
+        if c.rev_kw is not None:
+            v = c.rev_kw.value
             edits.append((pos(v.lineno, v.col_offset),
                           pos(v.end_lineno, v.end_col_offset), value))
-        else:
-            end = pos(node.end_lineno, node.end_col_offset) - 1  # the ')'
-            before = code[:end].rstrip()
-            sep = " " if before.endswith(",") or before.endswith("(") else ", "
-            edits.append((end, end, f"{sep}revision={value}"
-                          if not before.endswith("(") else f"revision={value}"))
+            continue
+        # Insert right after the last argument, so a trailing comma or comment
+        # before the closing parenthesis is left alone.
+        last = max([*node.args, *(k.value for k in node.keywords)], default=None,
+                   key=lambda n: (n.end_lineno, n.end_col_offset))
+        if last is None:
+            continue
+        end = pos(last.end_lineno, last.end_col_offset)
+        stop = pos(node.end_lineno, node.end_col_offset) - 1
+        i = end
+        while i < stop:  # step over a parenthesised last argument, not comments
+            if code[i] == "#":
+                i = code.index("\n", i)
+            elif code[i] == ")":
+                end = i + 1
+            i += 1
+        edits.append((end, end, f", revision={value}"))
+    return edits
 
+
+def _splice(code: str, edits: list[tuple[int, int, str]]) -> str:
     for start, stop, text in sorted(edits, reverse=True):
         code = code[:start] + text + code[stop:]
-    return code, len(edits)
+    return code
+
+
+def pin_source(code: str, lock: Lockfile) -> tuple[str, int]:
+    """Add/replace ``revision=`` on loads whose model is locked to a sha."""
+    tree = disc.parse(code)
+    edits = _pin_edits(code, tree, disc.call_sites(tree), lock)
+    return _splice(code, edits), len(edits)
+
+
+def pin_notebook(text: str, lock: Lockfile) -> tuple[str, int]:
+    nb = json.loads(text)
+    cells = disc.notebook_trees(nb)
+    consts = disc.shared_constants([t for *_, t in cells])
+    total = 0
+    for _, cell, src, tree in cells:
+        edits = _pin_edits(src, tree, disc.call_sites(tree, consts), lock)
+        if edits:
+            total += len(edits)
+            new = _splice(src, edits)
+            cell["source"] = new.splitlines(keepends=True) \
+                if isinstance(cell["source"], list) else new
+    if not total:
+        return text, 0
+    return json.dumps(nb, indent=1, ensure_ascii=False) + "\n", total

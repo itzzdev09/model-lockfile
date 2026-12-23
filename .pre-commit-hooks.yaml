@@ -1,0 +1,5 @@
+- id: modellock-discover
+  name: modellock (unpinned Hugging Face loads)
+  entry: modellock discover --unpinned-only
+  language: python
+  types_or: [python, jupyter]

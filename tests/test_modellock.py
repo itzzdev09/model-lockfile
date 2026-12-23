@@ -93,5 +93,7 @@ def test_bom_is_valid_cyclonedx():
     comp = doc["components"][0]
     assert comp["type"] == "machine-learning-model"
     assert comp["version"] == "86b5e09"
-    assert comp["hashes"][0] == {"alg": "SHA-256", "content": "deadbeef"}
+    assert comp["components"][0]["name"] == "model.safetensors"
+    assert comp["components"][0]["hashes"] == [{"alg": "SHA-256", "content": "deadbeef"}]
+    assert comp["licenses"] == [{"license": {"id": "Apache-2.0"}}]   # SPDX casing
     assert comp["purl"] == "pkg:huggingface/google-bert/bert-base-uncased@86b5e09"

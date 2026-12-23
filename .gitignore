@@ -22,3 +22,7 @@ run.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Built by docs/build.py
+docs/package.zip
+docs/samples.json

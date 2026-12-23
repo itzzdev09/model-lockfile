@@ -1,0 +1,23 @@
+# Copy to .github/workflows/ in your own repo: a weekly pull request that moves
+# models.lock and the pinned revisions in your source to the latest commits.
+# A bump is refused, and the job fails, if a repo or its owner was replaced.
+name: update models
+on:
+  schedule: [{ cron: "0 6 * * 1" }]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install git+https://github.com/itzzdev09/model-lockfile@v0.1.0
+      - run: modellock update && modellock pin src/
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          title: "Update pinned models"
+          branch: modellock/update

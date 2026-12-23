@@ -1,22 +1,34 @@
 name: "modellock"
-description: "Fail CI on unpinned Hugging Face model loads and malicious pickles."
+description: "Fail CI on unpinned Hugging Face loads, takeover drift and malicious pickles."
 branding:
   icon: "lock"
   color: "purple"
 
 inputs:
   paths:
-    description: "Space-separated source paths to scan for unpinned loads."
+    description: "Space-separated source paths to check for unpinned loads."
     required: false
     default: "."
-  scan-dir:
-    description: "Optional model directory to static-scan for malicious pickles."
-    required: false
-    default: ""
   fail-on-unpinned:
-    description: "Fail when an unpinned model load is found."
+    description: "Fail when an unpinned load is found."
     required: false
     default: "true"
+  lock:
+    description: "Lockfile to verify against the live Hub (empty = skip)."
+    required: false
+    default: ""
+  scan-dir:
+    description: "Model directory to scan for malicious pickles (empty = skip)."
+    required: false
+    default: ""
+  sarif:
+    description: "Also write unpinned loads as SARIF to this path (empty = skip)."
+    required: false
+    default: ""
+  hf-token:
+    description: "Hugging Face token, only needed to verify private repos."
+    required: false
+    default: ""
   python-version:
     required: false
     default: "3.12"
@@ -30,21 +42,32 @@ runs:
 
     - name: Install modellock
       shell: bash
-      run: pip install "${{ github.action_path }}"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: pip install --quiet "$ACTION_PATH"
 
-    - name: Discover unpinned model loads
+    # Inputs go through the environment, never into the script text, so a
+    # crafted value cannot inject shell commands. Paths are split on spaces.
+    - name: Check
       shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        FAIL_ON_UNPINNED: ${{ inputs.fail-on-unpinned }}
+        LOCK: ${{ inputs.lock }}
+        SCAN_DIR: ${{ inputs.scan-dir }}
+        SARIF: ${{ inputs.sarif }}
+        HF_TOKEN: ${{ inputs.hf-token }}
       run: |
         set +e
-        python -m modellock discover ${{ inputs.paths }}
-        code=$?
-        set -e
-        if [ "$code" = "1" ] && [ "${{ inputs.fail-on-unpinned }}" != "true" ]; then
-          code=0
-        fi
-        exit $code
+        status=0
+        read -ra paths <<< "$PATHS"
 
-    - name: Static-scan model artifacts
-      if: ${{ inputs.scan-dir != '' }}
-      shell: bash
-      run: python -m modellock scan "${{ inputs.scan-dir }}"
+        modellock discover "${paths[@]}"
+        code=$?
+        [ "$code" -gt 1 ] && exit "$code"
+        [ "$code" = 1 ] && [ "$FAIL_ON_UNPINNED" = "true" ] && status=1
+        [ -n "$SARIF" ] && modellock discover "${paths[@]}" --format sarif > "$SARIF"
+
+        if [ -n "$LOCK" ]; then modellock verify --lock "$LOCK" || status=1; fi
+        if [ -n "$SCAN_DIR" ]; then modellock scan "$SCAN_DIR" || status=1; fi
+        exit "$status"

@@ -4,109 +4,119 @@
     modellock lock src/ --hub            # create models.lock (resolve on the Hub)
     modellock pin src/                   # write revision=<locked sha> into source
     modellock verify                     # diff the lock against the live Hub
-    modellock update                     # bump to latest; refuses owner changes
+    modellock verify --local DIR --model org/name   # hash downloaded files
+    modellock update                     # bump to latest; refuses identity changes
     modellock scan ./model_dir           # static pickle + custom-code scan
-    modellock bom --lock models.lock     # emit a CycloneDX ML-BOM
+    modellock bom                        # emit a CycloneDX ML-BOM
+
+Exit codes: 0 clean, 1 findings, 2 could not run.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from pathlib import Path
 
+from . import __version__
 from . import bom as bom_mod
 from . import build as build_mod
 from . import discover as disc
+from . import hub
+from . import sarif
 from . import scan as scan_mod
 from . import verify as verify_mod
+from ._walk import source_files
 from .lock import Lockfile
 
 
+def _discover(paths: list[str]) -> list[disc.Load]:
+    return [ld for p in paths for ld in disc.scan_path(p)]
+
+
 def _cmd_discover(args: argparse.Namespace) -> int:
-    loads: list[disc.Load] = []
-    for p in args.paths:
-        loads += disc.scan_path(p)
-    shown = disc.unpinned(loads) if args.unpinned_only else loads
+    loads = _discover(args.paths)
+    bad = disc.unpinned(loads)
     if args.format == "json":
-        print(json.dumps([l.__dict__ for l in shown], indent=2))
+        print(json.dumps([ld.__dict__ for ld in (bad if args.unpinned_only else loads)], indent=2))
+    elif args.format == "sarif":
+        print(sarif.dumps([{
+            "rule": "unpinned-dataset" if ld.kind == "dataset" else "unpinned-model",
+            "level": "error" if ld.remote_code else "warning",
+            "message": f"{ld.func}({ld.model_id or '?'}): {ld.reason}",
+            "file": ld.file, "line": ld.line} for ld in bad]))
     else:
-        for l in shown:
-            flag = "OK " if l.pinned else "!! "
-            print(f"{flag}{l.file}:{l.line} {l.func}({l.model_id or '?'}) — {l.reason}")
-        n = len(disc.unpinned(loads))
-        print(f"\n{len(loads)} load(s), {n} unpinned")
-    return 1 if disc.unpinned(loads) else 0
+        for ld in bad if args.unpinned_only else loads:
+            flag = "OK " if ld.pinned else "!! "
+            print(f"{flag}{ld.where} {ld.func}({ld.model_id or '?'}) - {ld.reason}")
+        print(f"\n{len(loads)} load(s), {len(bad)} unpinned")
+    return 1 if bad else 0
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    findings = scan_mod.scan_dir(args.target) if _is_dir(args.target) \
-        else scan_mod.scan_file(args.target)
+    target = Path(args.target)
+    if not target.exists():
+        raise FileNotFoundError(f"no such file or directory: {target}")
+    findings = scan_mod.scan_dir(target) if target.is_dir() else scan_mod.scan_file(target)
     if args.format == "json":
         print(json.dumps([f.__dict__ for f in findings], indent=2))
+    elif args.format == "sarif":
+        print(sarif.dumps([{
+            "rule": "model-" + f.opcode.lower().replace("_", "-"),
+            "level": "error" if f.severity == "high" else "warning",
+            "message": f"{f.target}: {f.detail}" + (f" (in {f.member})" if f.member else ""),
+            "file": f.path} for f in findings]))
     else:
         for f in findings:
-            loc = f"{f.path}" + (f"::{f.member}" if f.member else "")
-            print(f"[{f.severity}] {loc} {f.opcode} {f.target} — {f.detail}")
-        print(f"\n{len(findings)} finding(s)")
-    return 1 if any(f.severity == "high" for f in findings) else 0
+            loc = f.path + (f"::{f.member}" if f.member else "")
+            print(f"[{f.severity}] {loc} {f.opcode} {f.target} - {f.detail}")
+        high = sum(f.severity == "high" for f in findings)
+        print(f"\n{len(findings)} finding(s), {high} high")
+    bad = ("high", "medium") if args.strict else ("high",)
+    return 1 if any(f.severity in bad for f in findings) else 0
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
-    from pathlib import Path
-    loads: list[disc.Load] = []
-    for p in args.paths:
-        loads += disc.scan_path(p)
     existing = Lockfile.load(args.lock) if Path(args.lock).exists() else None
-    fetch = verify_mod.fetch_snapshot if args.hub else None
-    try:
-        lock, warnings = build_mod.build_lock(loads, fetch, existing)
-    except RuntimeError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    lock, warnings = build_mod.build_lock(
+        _discover(args.paths), hub.fetch_snapshot if args.hub else None, existing)
     lock.dump(args.lock)
     for w in warnings:
         print(f"warning: {w}", file=sys.stderr)
-    print(f"wrote {args.lock}: {len(lock.models)} entr{'y' if len(lock.models) == 1 else 'ies'}")
+    n = len(lock.models)
+    print(f"wrote {args.lock}: {n} entr{'y' if n == 1 else 'ies'}")
     return 0
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
     lock = Lockfile.load(args.lock)
-    try:
-        updates = build_mod.update_lock(lock, verify_mod.fetch_snapshot)
-    except RuntimeError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    lock.dump(args.lock)
-    blocked = [u for u in updates if u.blocked]
+    updates = build_mod.update_lock(lock, hub.fetch_snapshot)
+    if not args.dry_run:
+        lock.dump(args.lock)
     for u in updates:
         if u.blocked:
             print(f"BLOCKED {u.key}: {u.blocked}")
         else:
-            print(f"bumped  {u.key}: {(u.old or 'unpinned')[:12]} -> {u.new[:12]}")
+            print(f"{'would bump' if args.dry_run else 'bumped'}  {u.key}: "
+                  f"{(u.old or 'unpinned')[:12]} -> {u.new[:12]}")
     if not updates:
         print("all entries at latest")
-    return 1 if blocked else 0
+    return 1 if any(u.blocked for u in updates) else 0
 
 
 def _cmd_pin(args: argparse.Namespace) -> int:
-    from pathlib import Path
     lock = Lockfile.load(args.lock)
-    files = []
-    for p in args.paths:
-        p = Path(p)
-        files += [p] if p.is_file() else sorted(p.rglob("*.py"))
     total = 0
-    for f in files:
-        with open(f, encoding="utf-8", newline="") as fh:
-            code = fh.read()
+    for f in [f for p in args.paths for f in source_files(p, {".py", ".ipynb"})]:
+        pin = build_mod.pin_notebook if f.suffix.lower() == ".ipynb" else build_mod.pin_source
         try:
-            new, n = build_mod.pin_source(code, lock)
-        except SyntaxError:
+            with open(f, encoding="utf-8", newline="") as fh:
+                new, n = pin(fh.read(), lock)
+        except (SyntaxError, ValueError):
             continue
         if n:
             total += n
-            print(f"{f}: pinned {n} load(s)")
+            print(f"{f.as_posix()}: pinned {n} load(s)")
             if not args.dry_run:
                 with open(f, "w", encoding="utf-8", newline="") as fh:
                     fh.write(new)
@@ -116,83 +126,102 @@ def _cmd_pin(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     lock = Lockfile.load(args.lock)
-    try:
-        report = verify_mod.verify_lockfile(lock, verify_mod.fetch_snapshot)
-    except RuntimeError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    ok = "ok - no drift"
+    if args.local:
+        key = args.model or (lock.keys()[0] if len(lock.models) == 1 else None)
+        if key not in lock.models:
+            raise ValueError("--local needs --model, one of: " + ", ".join(lock.keys()))
+        if not Path(args.local).is_dir():
+            raise FileNotFoundError(f"no such directory: {args.local}")
+        drifts, checked = verify_mod.verify_local(lock.models[key], args.local, args.all_files)
+        if not checked and not drifts:
+            raise ValueError(f"none of the files locked for {key} are in {args.local}")
+        report = {key: drifts} if drifts else {}
+        ok = f"ok - {checked} file(s) match the lock"
+    else:
+        report = verify_mod.verify_lockfile(lock, hub.fetch_snapshot)
     if args.format == "json":
         print(json.dumps({k: [d.__dict__ for d in v] for k, v in report.items()}, indent=2))
+    elif not report:
+        print(ok)
     else:
-        if not report:
-            print("ok — no drift")
         for key, drifts in report.items():
             for d in drifts:
-                print(f"[{d.kind}] {key} ({d.repo}) — {d.detail}")
+                print(f"[{d.kind}] {key} - {d.detail}")
     return 1 if report else 0
 
 
 def _cmd_bom(args: argparse.Namespace) -> int:
-    lock = Lockfile.load(args.lock)
-    out = bom_mod.dumps(lock)
+    out = bom_mod.dumps(Lockfile.load(args.lock))
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as fh:
-            fh.write(out)
+        Path(args.output).write_text(out, encoding="utf-8", newline="\n")
     else:
         print(out, end="")
     return 0
 
 
-def _is_dir(p: str) -> bool:
-    from pathlib import Path
-    return Path(p).is_dir()
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="modellock", description="Lockfile + verifier for ML models.",
+        epilog="exit codes: 0 clean, 1 findings, 2 could not run")
+    parser.add_argument("--version", action="version", version=f"modellock {__version__}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def cmd(name, fn, help_, lock=False, paths=False, formats=()):
+        p = sub.add_parser(name, help=help_)
+        if paths:
+            p.add_argument("paths", nargs="+")
+        if lock:
+            p.add_argument("--lock", default="models.lock", help="default: models.lock")
+        if formats:
+            p.add_argument("--format", choices=formats, default="text")
+        p.set_defaults(fn=fn)
+        return p
+
+    d = cmd("discover", _cmd_discover, "flag unpinned model loads in source",
+            paths=True, formats=("text", "json", "sarif"))
+    d.add_argument("--unpinned-only", action="store_true")
+
+    s = cmd("scan", _cmd_scan, "static pickle + custom-code scan of a model",
+            formats=("text", "json", "sarif"))
+    s.add_argument("target")
+    s.add_argument("--strict", action="store_true", help="exit 1 on medium findings too")
+
+    lk = cmd("lock", _cmd_lock, "create/extend models.lock from discovered loads",
+             lock=True, paths=True)
+    lk.add_argument("--hub", action="store_true",
+                    help="resolve commits, file hashes and owners on the Hub")
+
+    up = cmd("update", _cmd_update, "bump locked entries to the latest commit", lock=True)
+    up.add_argument("--dry-run", action="store_true")
+
+    pn = cmd("pin", _cmd_pin, "write revision=<locked sha> into source", lock=True, paths=True)
+    pn.add_argument("--dry-run", action="store_true")
+
+    v = cmd("verify", _cmd_verify, "diff a lockfile against the live Hub or files on disk",
+            lock=True, formats=("text", "json"))
+    v.add_argument("--local", metavar="DIR", help="hash downloaded files instead (offline)")
+    v.add_argument("--model", metavar="KEY", help="lock entry that --local holds")
+    v.add_argument("--all-files", action="store_true",
+                   help="with --local, also report locked files that are absent")
+
+    b = cmd("bom", _cmd_bom, "emit a CycloneDX ML-BOM from a lockfile", lock=True)
+    b.add_argument("-o", "--output")
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="modellock",
-                                     description="Lockfile + verifier for ML models.")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    d = sub.add_parser("discover", help="flag unpinned model loads in source")
-    d.add_argument("paths", nargs="+")
-    d.add_argument("--format", choices=("text", "json"), default="text")
-    d.add_argument("--unpinned-only", action="store_true")
-    d.set_defaults(fn=_cmd_discover)
-
-    s = sub.add_parser("scan", help="static pickle + custom-code scan of a model")
-    s.add_argument("target")
-    s.add_argument("--format", choices=("text", "json"), default="text")
-    s.set_defaults(fn=_cmd_scan)
-
-    lk = sub.add_parser("lock", help="create/extend models.lock from discovered loads")
-    lk.add_argument("paths", nargs="+")
-    lk.add_argument("--lock", default="models.lock")
-    lk.add_argument("--hub", action="store_true",
-                    help="resolve commits, file hashes and owners on the Hub")
-    lk.set_defaults(fn=_cmd_lock)
-
-    up = sub.add_parser("update", help="bump locked entries to the latest commit")
-    up.add_argument("--lock", default="models.lock")
-    up.set_defaults(fn=_cmd_update)
-
-    pn = sub.add_parser("pin", help="write revision=<locked sha> into source")
-    pn.add_argument("paths", nargs="+")
-    pn.add_argument("--lock", default="models.lock")
-    pn.add_argument("--dry-run", action="store_true")
-    pn.set_defaults(fn=_cmd_pin)
-
-    v = sub.add_parser("verify", help="diff a lockfile against live Hub state")
-    v.add_argument("--lock", required=True)
-    v.add_argument("--format", choices=("text", "json"), default="text")
-    v.set_defaults(fn=_cmd_verify)
-
-    b = sub.add_parser("bom", help="emit a CycloneDX ML-BOM from a lockfile")
-    b.add_argument("--lock", required=True)
-    b.add_argument("--output")
-    b.set_defaults(fn=_cmd_bom)
-
-    args = parser.parse_args(argv)
-    return args.fn(args)
+    for stream in (sys.stdout, sys.stderr):
+        try:  # legacy Windows code pages cannot print every model name
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    args = _parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except (OSError, ValueError, KeyError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

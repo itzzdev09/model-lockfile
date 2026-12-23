@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>modellock: a lockfile for Hugging Face models</title>
+<meta name="description" content="Find unpinned Hugging Face downloads, pin them to a commit, and scan model files for malicious pickles. Runs in your browser.">
+<meta property="og:title" content="modellock">
+<meta property="og:description" content="Pin the models your code downloads, and know when a name changes hands.">
+<meta property="og:image" content="https://itzzdev09.github.io/model-lockfile/preview.png">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231d4f9c'/><path d='M11 15v-3a5 5 0 0 1 10 0v3M9 15h14v9H9z' fill='none' stroke='white' stroke-width='3' stroke-linejoin='round'/></svg>">
+<link rel="stylesheet" href="font.css">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="wrap top">
+  <a class="name" href="./">modellock</a>
+  <nav aria-label="Main"><a href="#install">Install</a><a href="https://github.com/itzzdev09/model-lockfile">GitHub</a></nav>
+</header>
+<main>
+  <div class="wrap intro">
+    <h1>Pin the models your code downloads</h1>
+    <p>When a Hugging Face account is deleted, someone else can take its name and serve different files. modellock ties each model to one commit and tells you if the repository behind the name is replaced.</p>
+  </div>
+
+  <div class="wrap" id="source">
+    <div class="bench">
+      <div class="bar">
+        <span>Python source</span>
+        <button type="button" class="btn push" id="run">Check code</button>
+        <button type="button" class="btn main" id="pin">Pin versions</button>
+      </div>
+      <div class="panes">
+        <div class="editor">
+          <div class="nums" aria-hidden="true"></div>
+          <div class="text">
+            <pre class="paint" aria-hidden="true"></pre>
+            <textarea aria-label="Python code to check" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+          </div>
+        </div>
+        <div>
+          <div class="bar">
+            <div class="seg" role="tablist" aria-label="Results">
+              <button type="button" role="tab" id="t1" aria-controls="downloads" aria-selected="true">Downloads</button>
+              <button type="button" role="tab" id="t2" aria-controls="pinned" aria-selected="false" tabindex="-1">Pinned source</button>
+              <button type="button" role="tab" id="t3" aria-controls="lock" aria-selected="false" tabindex="-1">models.lock</button>
+              <button type="button" role="tab" id="t4" aria-controls="bom" aria-selected="false" tabindex="-1">ML-BOM</button>
+            </div>
+          </div>
+          <div class="out" id="downloads" role="tabpanel" aria-labelledby="t1"><ul class="found" id="found"></ul></div>
+          <div class="out" id="pinned" role="tabpanel" aria-labelledby="t2" tabindex="0" hidden><pre class="diff"></pre></div>
+          <div class="out" id="lock" role="tabpanel" aria-labelledby="t3" tabindex="0" hidden><pre></pre></div>
+          <div class="out" id="bom" role="tabpanel" aria-labelledby="t4" tabindex="0" hidden><pre></pre></div>
+        </div>
+      </div>
+      <div class="bar foot">
+        <span class="status" id="status" role="status">Loading the example</span>
+        <span class="status push">Your code stays in this page. Pinning sends only the model names to Hugging Face.</span>
+      </div>
+    </div>
+  </div>
+
+  <section class="wrap more scan">
+    <h2>Check a model file before you load it</h2>
+    <p>Older PyTorch and joblib files can run commands as they open. This reads the file without opening it that way. The file stays on your computer.</p>
+    <div class="bench panes">
+      <div class="drop">
+        <button type="button" class="btn main" id="choose">Choose a model file</button>
+        <input type="file" id="file" hidden>
+        <p>or drop one here: .pt, .bin, .ckpt, .pkl, .joblib, .npy, .keras</p>
+        <div class="seg" role="group" aria-label="Example files">
+          <button type="button" data-scan="malicious">Malicious example</button>
+          <button type="button" data-scan="clean">Clean example</button>
+        </div>
+      </div>
+      <div>
+        <div class="bar"><strong id="scan-status" role="status"></strong></div>
+        <div class="out"><ul class="found" id="scanned"></ul></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap more">
+    <h2>A stolen name looks the same</h2>
+    <p>Hugging Face gives every repository and account an internal id as well as a name. modellock stores both ids, so a new account under an old name stands out. The values after the takeover are made up.</p>
+    <table class="facts">
+      <thead><tr><th>Checked</th><th>In models.lock</th><th>After a takeover</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Name</th><td data-l="Locked"><code>google-bert/bert-base-uncased</code></td><td data-l="Now"><code>google-bert/bert-base-uncased</code></td><td class="same">Same</td></tr>
+        <tr><th scope="row">Account id</th><td data-l="Locked"><code>65aac71a494b2faa87f9a3f9</code></td><td data-l="Now"><code>6b10c4e2f7a95d0012ab34cd</code></td><td class="differs">owner_changed</td></tr>
+        <tr><th scope="row">Repository id</th><td data-l="Locked"><code>621ffdc036468d709f174338</code></td><td data-l="Now"><code>6b10c51ef7a95d0012ab34f0</code></td><td class="differs">repo_replaced</td></tr>
+        <tr><th scope="row">Pinned commit</th><td data-l="Locked"><code>86b5e0934494</code></td><td data-l="Now">Not in the new repository</td><td class="differs">commit_vanished</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="wrap more split" id="install">
+    <div>
+      <h2>Run it on your project</h2>
+      <p>It needs Python 3.11 or later and nothing else. The package called modellock on PyPI is a different project, so install from GitHub.</p>
+    </div>
+    <div>
+      <div class="cmd"><pre>pip install git+https://github.com/itzzdev09/model-lockfile@v0.1.0</pre></div>
+      <div class="cmd"><pre>modellock discover src/
+modellock lock src/ --hub
+modellock pin src/
+modellock verify</pre></div>
+    </div>
+  </section>
+
+  <section class="wrap more split">
+    <div>
+      <h2>Keep it pinned in CI</h2>
+      <p>The check fails when someone adds an unpinned download, or when a locked repository is deleted, replaced or altered.</p>
+    </div>
+    <div>
+      <div class="cmd"><pre>- uses: itzzdev09/model-lockfile@v0.1.0
+  with:
+    paths: "src"
+    lock: "models.lock"</pre></div>
+    </div>
+  </section>
+
+  <section class="wrap more">
+    <h2>What it can miss</h2>
+    <ul class="limits">
+      <li>A name built at runtime cannot be pinned. It is listed so you can lock it by hand.</li>
+      <li>A clean file scan is not proof of safety. Use .safetensors files where you can.</li>
+      <li>Only Hugging Face is covered, not torch.hub, ModelScope or Ollama.</li>
+    </ul>
+  </section>
+</main>
+<footer class="wrap"><span>modellock 0.1.0, Apache-2.0</span><a href="https://github.com/itzzdev09/model-lockfile">Source on GitHub</a><a href="https://itzzdev09.github.io/crypto-codemod/">Also by the author: cryptomod</a></footer>
+</body>
+</html>

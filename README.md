@@ -1,108 +1,124 @@
 # modellock
 
-A **lockfile and verifier for ML models** — `package-lock.json` + Dependabot,
-but for Hugging Face models and datasets.
+A **lockfile and verifier for ML models** — `package-lock.json` plus Dependabot,
+for Hugging Face models and datasets. Standard library only, no dependencies.
+
+**[Try it in your browser](https://itzzdev09.github.io/model-lockfile/)** — the real package, running locally in the page.
+
+![modellock listing unpinned Hugging Face downloads](docs/preview.png)
 
 ## The risk
 
-"Model Namespace Reuse" (Unit 42): when a Hugging Face author/org is deleted
-or transferred, anyone can re-register the `Author/ModelName` and serve a
-malicious model in its place. Thousands of open-source projects hard-code such
-names and fetch the floating `latest`, so a takeover ships straight into their
-pipeline. The standard fix is pinning an immutable commit `revision`.
-
-## What it does
-
-`hfpin` already flags unpinned downloads and adds `revision=` SHAs. `modellock`
-treats models like a locked dependency tree:
-
-- a **lockfile** with the pinned commit, per-file SHA-256 (from the Hub's LFS
-  metadata) and the owning account, for models *and* datasets;
-- **drift detection** against the live Hub: repo gone, owner changed, renamed,
-  pinned commit vanished, file hash changed;
-- **safe updates**: `update` bumps entries to the latest commit but refuses any
-  entry whose owner changed — that is the takeover signal, left for a human;
-- **source pinning**: `pin` writes `revision="<sha>"` into your calls;
-- a **static pickle scanner** that walks opcodes with `pickletools` (never
-  unpickles) and flags dangerous imports, plus repos that ship custom code;
-- a **CycloneDX 1.6 ML-BOM** export.
+When a Hugging Face account is deleted or renamed, someone else can register the
+same name and publish their own files under `Author/ModelName` ("Model Namespace
+Reuse", Unit 42). Code that loads `from_pretrained("Author/ModelName")` then
+runs the attacker's model. Pinning an immutable commit fixes it; `modellock`
+does the pinning, and tells you when the name has changed hands.
 
 ## Install
 
 ```bash
-pip install -e .            # offline core, standard library only
-pip install -e ".[hub]"     # + huggingface_hub for lock --hub / verify / update
+pip install git+https://github.com/itzzdev09/model-lockfile@v0.1.0
 ```
 
-## Usage
+Python 3.11+. The command is `modellock`; the package is `model-lockfile`.
+**`modellock` on PyPI is an unrelated project — do not install that one.**
+
+## Use it
 
 ```bash
-modellock discover src/             # flag unpinned loads; exit 1 on any (CI gate)
-modellock lock src/ --hub           # create models.lock, resolving each entry on the Hub
-modellock pin src/                  # write revision="<locked sha>" into the source
-modellock verify --lock models.lock # diff the lock against the live Hub; exit 1 on drift
-modellock update                    # bump to latest; exit 1 if any bump was blocked
-modellock scan ./model_dir          # static pickle + custom-code scan; exit 1 on high
-modellock bom --lock models.lock    # emit a CycloneDX ML-BOM
+modellock discover src/       # find unpinned loads in .py files and notebooks
+modellock lock src/ --hub     # resolve each one on the Hub, write models.lock
+modellock pin src/            # write revision="<sha>" into your source
 ```
 
-Typical adoption: `lock --hub` → `pin` → commit both → run `discover` and
-`verify` in CI, and `update` on a schedule (open the PR with your usual
-tooling). `discover`, `pin`, `scan` and `bom` never touch the network.
+Commit `models.lock` and the pinned source, then keep them honest:
 
-Recognised loaders: `from_pretrained`, `hf_hub_download`, `snapshot_download`,
-`pipeline(..., model=...)`, `load_dataset`. A revision counts as pinned only
-when it is a full 40-hex commit SHA — branches and tags are mutable.
-
-### `models.lock`
-
-```json
-{
-  "version": 1,
-  "models": {
-    "google-bert/bert-base-uncased": {
-      "repo": "google-bert/bert-base-uncased",
-      "revision": "86b5e0934494bd15c9632b12f734a8a67f723594",
-      "files": { "model.safetensors": "sha256:…" },
-      "owner": { "id": "google-bert", "created": null, "type": null },
-      "license": null,
-      "kind": "model"
-    }
-  }
-}
+```bash
+modellock verify              # has any locked repo been deleted, replaced or altered?
+modellock update              # move to the latest commits; refuses replaced repos
+modellock scan ./model_dir    # look for malicious pickles without loading them
+modellock verify --local DIR --model org/name   # hash downloaded files, offline
+modellock bom -o ml-bom.json  # CycloneDX 1.6 ML-BOM
 ```
 
-## Drift kinds (`verify`)
+Exit codes are the same everywhere: `0` clean, `1` findings, `2` could not run.
+`discover` and `scan` also take `--format json` and `--format sarif`.
+
+### What `discover` understands
+
+`from_pretrained`, `hf_hub_download`, `snapshot_download`, `load_dataset` and
+transformers' `pipeline(model=...)`. Ids stored in a constant
+(`MODEL = "org/name"`) are resolved, across notebook cells too. Local paths and
+built-in dataset loaders are ignored. Only a full 40-character commit SHA counts
+as pinned, because branches and tags can move. Silence a line with
+`# modellock: ignore`.
+
+### What `verify` reports
 
 | Kind | Meaning |
 |---|---|
-| `repo_gone` | the id no longer resolves — the namespace may be free to re-register |
-| `owner_changed` | the owning account differs from the lock — treat as a takeover |
-| `renamed` | the id now redirects to another canonical repo |
+| `repo_gone` | the name no longer resolves, and may be free to register |
+| `repo_replaced` | **same name, different repository** |
+| `owner_changed` | the account behind the name is a different account |
+| `renamed` | the name now redirects elsewhere |
 | `commit_vanished` | the pinned commit no longer exists |
-| `hash_changed` | a locked file's content differs at the pinned commit |
+| `hash_changed` | a locked file's content differs |
+
+A re-registered name looks identical, so comparing names proves nothing. The
+lock also records the Hub's internal ids for the repository and the account; a new
+registration under an old name gets different ones.
+
+### What `scan` catches
+
+It reads pickle opcodes with an emulated stack and memo, and never unpickles.
+Imports that PyTorch and NumPy checkpoints normally need are ignored; ones that
+can run commands, read files or open sockets are **high**; anything else is
+**medium** for you to review (`--strict` fails on those too).
+
+It covers zip, tar and legacy multi-pickle `torch.save` files, gzip/bz2/xz/zlib
+(joblib), NumPy object arrays, Keras `Lambda` layers, `auto_map` remote code, and
+common evasions: memoised names, dotted attribute walks, payloads before a
+deliberate stream break, 7z archives posing as checkpoints, odd file names.
 
 ## CI
 
-- [`action.yml`](action.yml) — composite Action running `discover` (and
-  optionally `scan`) as a gate; sample in [`.github/workflows/modellock.yml`](.github/workflows/modellock.yml).
-- [`.github/workflows/tests.yml`](.github/workflows/tests.yml) — test suite on
-  Python 3.11–3.13.
+```yaml
+- uses: itzzdev09/model-lockfile@v0.1.0
+  with:
+    paths: "src"
+    lock: "models.lock"      # optional: check the live Hub too
+```
+
+pre-commit:
+
+```yaml
+- repo: https://github.com/itzzdev09/model-lockfile
+  rev: v0.1.0
+  hooks: [{ id: modellock-discover }]
+```
+
+For a weekly update pull request, copy
+[`examples/update-models.yml`](examples/update-models.yml).
 
 ## Limits
 
-- Model ids must be string literals to be locked or pinned; dynamic ids are
-  reported as warnings.
-- Owner tracking is by account id; account creation dates are not fetched.
-- Only the Hugging Face Hub. ModelScope, Ollama and `torch.hub` (GitHub repos,
-  same takeover risk) are not covered.
-- Signature verification (OpenSSF model signing / Sigstore) is not implemented.
+- Ids built at runtime cannot be locked; they are reported as warnings.
+- A clean `scan` is not proof of safety. Prefer `.safetensors` where you can.
+- After the first array in a joblib file, the rest is pattern-matched, not parsed.
+- Only the Hugging Face Hub. `torch.hub`, ModelScope and Ollama are not covered.
+- The internal ids come from the Hub's public API, but Hugging Face does not
+  document them as permanent. A change means "look into it", not proof of an attack.
+- Signatures (OpenSSF model signing) are not checked.
 
-## Responsible use
+If you find a popular project loading from an abandoned name, tell its
+maintainers. **Do not register the name yourself.**
 
-If you find a popular project still loading from an abandoned namespace,
-report it to the maintainers. **Do not register the name yourself.**
+## Development
 
-## License
+```bash
+pip install -e ".[dev]"
+python -m pytest -q
+```
 
 Apache-2.0.
