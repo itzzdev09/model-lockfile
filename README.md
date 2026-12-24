@@ -1,58 +1,87 @@
 # modellock
 
-A **lockfile and verifier for ML models** — `package-lock.json` plus Dependabot,
-for Hugging Face models and datasets. Standard library only, no dependencies.
+[![tests](https://github.com/itzzdev09/model-lockfile/actions/workflows/tests.yml/badge.svg)](https://github.com/itzzdev09/model-lockfile/actions/workflows/tests.yml)
 
-**[Try it in your browser](https://itzzdev09.github.io/model-lockfile/)** — the real package, running locally in the page.
+**A lockfile for Hugging Face models and datasets.** It pins each one to an exact
+commit, tells you if the repository behind a name is replaced, and scans model
+files for malicious pickles. Python 3.11+, no dependencies.
+
+**[Try it in your browser](https://itzzdev09.github.io/model-lockfile/)**: it runs
+the real package inside the page.
 
 ![modellock listing unpinned Hugging Face downloads](docs/preview.png)
 
-## The risk
-
-When a Hugging Face account is deleted or renamed, someone else can register the
-same name and publish their own files under `Author/ModelName` ("Model Namespace
-Reuse", Unit 42). Code that loads `from_pretrained("Author/ModelName")` then
-runs the attacker's model. Pinning an immutable commit fixes it; `modellock`
-does the pinning, and tells you when the name has changed hands.
-
-## Install
+## Quick start
 
 ```bash
 pip install git+https://github.com/itzzdev09/model-lockfile@v0.1.0
+modellock discover src/
 ```
 
-Python 3.11+. The command is `modellock`; the package is `model-lockfile`.
-**`modellock` on PyPI is an unrelated project — do not install that one.**
+> **Do not run `pip install modellock`.** That PyPI package is an unrelated
+> project. This one is installed from GitHub; its command is `modellock`.
 
-## Use it
+`discover` lists every model your code downloads and whether it can change under
+you. From [`examples/`](examples/):
+
+```text
+!! examples/loads_sample.py:6 from_pretrained(google-bert/bert-base-uncased) - no revision pinned
+!! examples/loads_sample.py:9 from_pretrained(some-org/model) - revision 'main' is mutable (not a commit sha)
+OK examples/loads_sample.py:12 from_pretrained(google-bert/bert-base-uncased) - pinned to commit sha
+!! examples/loads_sample.py:18 hf_hub_download(some-org/model) - no revision pinned
+!! examples/loads_sample.py:20 pipeline(distilbert-base-uncased) - no revision pinned
+
+5 load(s), 4 unpinned
+```
+
+Then lock and pin them:
 
 ```bash
-modellock discover src/       # find unpinned loads in .py files and notebooks
-modellock lock src/ --hub     # resolve each one on the Hub, write models.lock
-modellock pin src/            # write revision="<sha>" into your source
+modellock lock src/ --hub     # look each one up on the Hub, write models.lock
+modellock pin src/            # write revision="<commit>" into your source
+modellock verify              # later: has anything been deleted, replaced or altered?
 ```
 
-Commit `models.lock` and the pinned source, then keep them honest:
+Commit `models.lock` and the pinned source. `pin` edits your files; add
+`--dry-run` to see how many loads it would change first.
 
-```bash
-modellock verify              # has any locked repo been deleted, replaced or altered?
-modellock update              # move to the latest commits; refuses replaced repos
-modellock scan ./model_dir    # look for malicious pickles without loading them
-modellock verify --local DIR --model org/name   # hash downloaded files, offline
-modellock bom -o ml-bom.json  # CycloneDX 1.6 ML-BOM
-```
+## Why
 
-Exit codes are the same everywhere: `0` clean, `1` findings, `2` could not run.
-`discover` and `scan` also take `--format json` and `--format sarif`.
+When a Hugging Face account is deleted or renamed, someone else can register the
+same name and publish their own files under `Author/ModelName`. Code that loads
+that name then gets the attacker's model. Unit 42 describes this as
+[Model Namespace Reuse](https://unit42.paloaltonetworks.com/model-namespace-reuse/).
+
+Pinning to a commit fixes it, because a commit cannot be changed. `modellock` does
+the pinning, and tells you when a name has changed hands.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `modellock discover PATH...` | find unpinned loads in `.py` files and notebooks |
+| `modellock lock PATH... --hub` | record the commit, file hashes and owner in `models.lock` |
+| `modellock pin PATH...` | write the locked commit into your source |
+| `modellock verify` | compare the lock with the live Hub |
+| `modellock verify --local DIR --model org/name` | hash downloaded files instead, offline |
+| `modellock update` | move to the latest commits; refuses replaced repositories |
+| `modellock scan PATH` | look for malicious pickles without loading them |
+| `modellock bom -o ml-bom.json` | write a [CycloneDX](https://cyclonedx.org/capabilities/mlbom/) 1.6 ML-BOM, an inventory of your models |
+
+Exit codes: `0` clean, `1` findings, `2` could not run. `discover` and `scan`
+take `--format text`, `json` or `sarif`; `verify` takes `text` or `json`.
+
+Set `HF_TOKEN` for private repositories and `HF_ENDPOINT` to use a mirror.
 
 ### What `discover` understands
 
 `from_pretrained`, `hf_hub_download`, `snapshot_download`, `load_dataset` and
-transformers' `pipeline(model=...)`. Ids stored in a constant
+transformers' `pipeline(model=...)`. Names stored in a constant
 (`MODEL = "org/name"`) are resolved, across notebook cells too. Local paths and
-built-in dataset loaders are ignored. Only a full 40-character commit SHA counts
-as pinned, because branches and tags can move. Silence a line with
-`# modellock: ignore`.
+built-in dataset loaders are ignored.
+
+Only a full 40-character commit counts as pinned, because branches and tags can
+move. Silence a line with `# modellock: ignore`.
 
 ### What `verify` reports
 
@@ -65,32 +94,51 @@ as pinned, because branches and tags can move. Silence a line with
 | `commit_vanished` | the pinned commit no longer exists |
 | `hash_changed` | a locked file's content differs |
 
-A re-registered name looks identical, so comparing names proves nothing. The
-lock also records the Hub's internal ids for the repository and the account; a new
+A re-registered name looks identical, so comparing names proves nothing. The lock
+also records the Hub's internal ids for the repository and the account. A new
 registration under an old name gets different ones.
 
 ### What `scan` catches
 
-It reads pickle opcodes with an emulated stack and memo, and never unpickles.
-Imports that PyTorch and NumPy checkpoints normally need are ignored; ones that
-can run commands, read files or open sockets are **high**; anything else is
-**medium** for you to review (`--strict` fails on those too).
+It reads the pickle instructions and never unpickles, so scanning a file does not
+run it. Imports that PyTorch and NumPy checkpoints normally need are ignored.
+Ones that can run commands, read files or open sockets are **high**. Anything else
+is **medium**, for you to review; `--strict` fails on those too.
 
-It covers zip, tar and legacy multi-pickle `torch.save` files, gzip/bz2/xz/zlib
-(joblib), NumPy object arrays, Keras `Lambda` layers, `auto_map` remote code, and
-common evasions: memoised names, dotted attribute walks, payloads before a
-deliberate stream break, 7z archives posing as checkpoints, odd file names.
+<details>
+<summary>Formats and evasions covered</summary>
 
-## CI
+- zip, tar and legacy multi-pickle `torch.save` files
+- gzip, bz2, xz and zlib (joblib)
+- NumPy object arrays
+- Keras `Lambda` layers
+- `auto_map` remote code
+- Evasions: memoised names, dotted attribute walks, payloads placed before a
+  deliberate stream break, 7z archives posing as checkpoints, odd file names
+
+</details>
+
+## Run it in CI
 
 ```yaml
+- uses: actions/checkout@v4
 - uses: itzzdev09/model-lockfile@v0.1.0
   with:
     paths: "src"
-    lock: "models.lock"      # optional: check the live Hub too
+    lock: "models.lock"
 ```
 
-pre-commit:
+| Input | Default | Meaning |
+|---|---|---|
+| `paths` | `.` | source to check, separated by spaces |
+| `fail-on-unpinned` | `true` | fail when an unpinned load is found |
+| `lock` | none | lockfile to verify against the live Hub |
+| `scan-dir` | none | model folder to scan for malicious pickles |
+| `sarif` | none | also write SARIF here, for GitHub code scanning |
+| `hf-token` | none | needed only to verify private repositories |
+| `python-version` | `3.12` | Python to run it with |
+
+As a pre-commit hook:
 
 ```yaml
 - repo: https://github.com/itzzdev09/model-lockfile
@@ -98,27 +146,37 @@ pre-commit:
   hooks: [{ id: modellock-discover }]
 ```
 
-For a weekly update pull request, copy
+For a weekly pull request with new model versions, copy
 [`examples/update-models.yml`](examples/update-models.yml).
 
 ## Limits
 
-- Ids built at runtime cannot be locked; they are reported as warnings.
+- Names built at runtime cannot be locked. They are reported as warnings.
 - A clean `scan` is not proof of safety. Prefer `.safetensors` where you can.
 - After the first array in a joblib file, the rest is pattern-matched, not parsed.
-- Only the Hugging Face Hub. `torch.hub`, ModelScope and Ollama are not covered.
+- Hugging Face Hub only. `torch.hub`, ModelScope and Ollama are not covered.
 - The internal ids come from the Hub's public API, but Hugging Face does not
-  document them as permanent. A change means "look into it", not proof of an attack.
+  document them as permanent. A change means "look into it", not proof of an
+  attack.
 - Signatures (OpenSSF model signing) are not checked.
 
-If you find a popular project loading from an abandoned name, tell its
-maintainers. **Do not register the name yourself.**
+Found a popular project loading from an abandoned name? Tell its maintainers.
+**Do not register the name yourself.**
 
 ## Development
 
 ```bash
+git clone https://github.com/itzzdev09/model-lockfile && cd model-lockfile
 pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-Apache-2.0.
+## Related
+
+[cryptomod](https://github.com/itzzdev09/crypto-codemod) finds crypto a quantum
+computer will break. [mcpfuzz](https://github.com/itzzdev09/mcp-fuzzer) fuzzes MCP
+servers.
+
+## License
+
+[Apache-2.0](LICENSE)

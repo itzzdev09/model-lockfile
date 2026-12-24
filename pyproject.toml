@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "model-lockfile"   # "modellock" on PyPI is an unrelated package
 version = "0.1.0"
-description = "A lockfile and verifier for ML models: pin revisions, hash files, scan pickles, emit a CycloneDX ML-BOM."
+description = "A lockfile for Hugging Face models and datasets: pin each to a commit, detect replaced repositories, scan for malicious pickles."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
